@@ -1,36 +1,9 @@
 // api/analyze-document.js
 // Gemini Vision API for Fahrzeugschein (registration document) OCR
 
-export default async function handler(req, res) {
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
-  }
+import { generateJSON, sendError } from './_lib/llm.js';
 
-  try {
-    const { document, documentType } = req.body;
-
-    const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-
-    if (!GEMINI_API_KEY) {
-      console.error('GEMINI_API_KEY not configured');
-      return res.status(500).json({ 
-        error: 'API Key not configured' 
-      });
-    }
-
-    // Call Gemini Vision API for OCR
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              {
-                text: `This is a German vehicle registration document (Fahrzeugschein/Zulassungsbescheinigung Teil I).
+const PROMPT = `This is a German vehicle registration document (Fahrzeugschein/Zulassungsbescheinigung Teil I).
 
 CRITICAL: Extract ALL readable vehicle information. Be thorough!
 
@@ -94,71 +67,38 @@ IMPORTANT INSTRUCTIONS:
   "extractedInfo": ""
 }
 
-7. Extract EVERYTHING visible - even partial information is better than nothing!`
-              },
-              {
-                inline_data: {
-                  mime_type: "image/jpeg",
-                  data: document
-                }
-              }
-            ]
-          }],
-          generationConfig: {
-            temperature: 0.1, // Very low temperature for maximum OCR accuracy
-            maxOutputTokens: 2048, // Increased for detailed extraction
-          }
-        })
-      }
-    );
+7. Extract EVERYTHING visible - even partial information is better than nothing!`;
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error('Gemini Vision API Error:', response.status, errorText);
-      return res.status(response.status).json({ 
-        error: `Vision API Error: ${response.status}`,
-        details: errorText
-      });
+const ALLOWED_MIME = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  try {
+    const { document, mimeType } = req.body;
+    if (!document || typeof document !== 'string') {
+      return res.status(400).json({ error: 'BAD_INPUT' });
     }
+    const imageMime = ALLOWED_MIME.includes(mimeType) ? mimeType : 'image/jpeg';
 
-    const data = await response.json();
-    
-    if (!data.candidates || !data.candidates[0] || !data.candidates[0].content) {
-      console.error('Invalid Gemini response:', data);
-      return res.status(500).json({ 
-        error: 'Invalid response from Vision API' 
-      });
-    }
-
-    const generatedText = data.candidates[0].content.parts[0].text;
-
-    // Extract JSON from response
-    const jsonMatch = generatedText.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      const result = JSON.parse(jsonMatch[0]);
-      
-      // Check if there was an error reading the document
-      if (result.error) {
-        return res.status(400).json({ 
-          error: result.error,
-          extractedInfo: '' 
-        });
-      }
-      
-      return res.status(200).json(result);
-    } else {
-      console.error('Could not parse JSON from:', generatedText);
-      return res.status(500).json({ 
-        error: 'Could not parse API response',
-        rawResponse: generatedText 
-      });
-    }
-
-  } catch (error) {
-    console.error('Server Error:', error);
-    return res.status(500).json({ 
-      error: 'Internal server error',
-      message: error.message 
+    const { data, provider } = await generateJSON({
+      prompt: PROMPT,
+      image: document,
+      imageMime,
+      temperature: 0.1,
+      maxTokens: 2048,
     });
+
+    res.setHeader('X-AI-Provider', provider);
+
+    if (data.error) {
+      // Model could not read the input – not a technical failure
+      return res.status(422).json({ error: 'UNREADABLE', extractedInfo: '' });
+    }
+    return res.status(200).json(data);
+  } catch (error) {
+    return sendError(res, error);
   }
 }

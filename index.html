@@ -60,6 +60,16 @@
           });
       }
       
+      function trackApiError(endpoint, status, code) {
+          gtag('event', 'api_error', {
+              'event_category': 'error',
+              'event_label': endpoint + ':' + code,
+              'endpoint': endpoint,
+              'http_status': status,
+              'error_code': code
+          });
+      }
+      
       function trackLanguageSwitch(language) {
           gtag('event', 'switch_language', {
               'event_category': 'user_preference',
@@ -363,6 +373,54 @@
             const [showPaymentModal, setShowPaymentModal] = useState(false);
             const [isProcessingPayment, setIsProcessingPayment] = useState(false);
             const [checkedItems, setCheckedItems] = useState({});
+            const [retryAction, setRetryAction] = useState(null);
+
+            // Translate API failures into user-friendly messages + GA4 tracking
+            const API_ERRORS = {
+                de: {
+                    QUOTA: 'Unser KI-Service ist gerade stark ausgelastet. Bitte versuche es in ein paar Minuten erneut.',
+                    RATE_LIMIT: 'Gerade kommen sehr viele Anfragen gleichzeitig. Bitte warte kurz und versuche es erneut.',
+                    UPSTREAM: 'Der KI-Service antwortet gerade nicht zuverlässig. Bitte versuche es erneut.',
+                    BAD_INPUT: 'Die Eingabe konnte nicht verarbeitet werden. Bitte prüfe deine Fahrzeugangaben.',
+                    UNREADABLE: 'Das Bild konnte nicht ausgewertet werden. Bitte ein schärferes Foto verwenden oder die Daten als Text eingeben.',
+                    NETWORK: 'Keine Verbindung zum Server. Bitte prüfe deine Internetverbindung.',
+                },
+                en: {
+                    QUOTA: 'Our AI service is under heavy load right now. Please try again in a few minutes.',
+                    RATE_LIMIT: 'Lots of requests at the moment. Please wait a moment and try again.',
+                    UPSTREAM: 'The AI service is not responding reliably right now. Please try again.',
+                    BAD_INPUT: 'Your input could not be processed. Please check the vehicle details.',
+                    UNREADABLE: 'The image could not be read. Please use a sharper photo or enter the details as text.',
+                    NETWORK: 'Cannot reach the server. Please check your internet connection.',
+                },
+            };
+
+            const callApi = async (endpoint, payload) => {
+                let response;
+                try {
+                    response = await fetch(endpoint, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload),
+                    });
+                } catch (networkErr) {
+                    if (typeof trackApiError !== 'undefined') trackApiError(endpoint, 0, 'NETWORK');
+                    const e = new Error(API_ERRORS[lang].NETWORK);
+                    e.retryable = true;
+                    throw e;
+                }
+                if (response.ok) return response.json();
+
+                let code = 'UPSTREAM';
+                try {
+                    const body = await response.json();
+                    if (body && API_ERRORS.en[body.error]) code = body.error;
+                } catch (_) { /* non-JSON error page */ }
+                if (typeof trackApiError !== 'undefined') trackApiError(endpoint, response.status, code);
+                const e = new Error(API_ERRORS[lang][code]);
+                e.retryable = !['BAD_INPUT', 'UNREADABLE'].includes(code);
+                throw e;
+            };
 
             // Track language switches
             const handleLanguageSwitch = (newLang) => {
@@ -380,6 +438,7 @@
                 setPremiumChecklist(null);
                 setCheckedItems({});
                 setError(null);
+                setRetryAction(null);
                 window.scrollTo(0, 0);
             };
 
@@ -402,20 +461,16 @@
                         reader.readAsDataURL(file);
                     });
 
-                    const response = await fetch('/api/analyze-image', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ image: base64, analysisType: 'vehicle-identification' }),
+                    const data = await callApi('/api/analyze-image', {
+                        image: base64,
+                        mimeType: file.type,
+                        analysisType: 'vehicle-identification',
                     });
-
-                    if (!response.ok) throw new Error('Image analysis failed');
-
-                    const data = await response.json();
-                    setVehicleInfo(data.vehicleDescription || '');
+                    setVehicleInfo(data.extractedInfo || data.vehicleDescription || '');
                     setInputMode('text');
                     
                 } catch (err) {
-                    setError('Could not analyze image. Please try text input instead.');
+                    setError(err.message);
                 } finally {
                     setLoading(false);
                 }
@@ -440,20 +495,16 @@
                         reader.readAsDataURL(file);
                     });
 
-                    const response = await fetch('/api/analyze-document', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ document: base64, documentType: 'registration' }),
+                    const data = await callApi('/api/analyze-document', {
+                        document: base64,
+                        mimeType: file.type,
+                        documentType: 'registration',
                     });
-
-                    if (!response.ok) throw new Error('Document analysis failed');
-
-                    const data = await response.json();
                     setVehicleInfo(data.extractedInfo || '');
                     setInputMode('text');
                     
                 } catch (err) {
-                    setError('Could not read document. Please try text input instead.');
+                    setError(err.message);
                 } finally {
                     setLoading(false);
                 }
@@ -577,6 +628,7 @@
 
                 setLoading(true);
                 setError(null);
+                setRetryAction(null);
                 setLiteChecklist(null);
                 setPremiumChecklist(null);
                 setCheckedItems({});
@@ -588,18 +640,14 @@
                 const vehicleInfoWithLang = vehicleInfo + languageInstruction;
 
                 try {
-                    const response = await fetch('/api/generate-checklist', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ vehicleInfo: vehicleInfoWithLang, checkType: 'lite' }),
+                    const data = await callApi('/api/generate-checklist', {
+                        vehicleInfo: vehicleInfoWithLang,
+                        checkType: 'lite',
                     });
-
-                    if (!response.ok) throw new Error('Error generating checklist');
-
-                    const data = await response.json();
                     setLiteChecklist(data);
                 } catch (err) {
                     setError(err.message);
+                    if (err.retryable) setRetryAction(() => handleGenerateLite);
                 } finally {
                     setLoading(false);
                 }
@@ -614,6 +662,7 @@
                 
                 setIsProcessingPayment(true);
                 setError(null);
+                setRetryAction(null);
                 
                 try {
                     await new Promise(resolve => setTimeout(resolve, 1500));
@@ -624,15 +673,10 @@
                     
                     const vehicleInfoWithLang = vehicleInfo + languageInstruction;
                     
-                    const response = await fetch('/api/generate-checklist', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ vehicleInfo: vehicleInfoWithLang, checkType: 'premium' }),
+                    const data = await callApi('/api/generate-checklist', {
+                        vehicleInfo: vehicleInfoWithLang,
+                        checkType: 'premium',
                     });
-
-                    if (!response.ok) throw new Error('Error generating premium checklist');
-
-                    const data = await response.json();
                     setPremiumChecklist(data);
                     
                     setTimeout(() => {
@@ -643,6 +687,8 @@
                 } catch (err) {
                     setError(err.message);
                     setIsProcessingPayment(false);
+                    setShowPaymentModal(false);
+                    if (err.retryable) setRetryAction(() => handlePremiumUpgrade);
                 }
             };
 
@@ -1051,16 +1097,34 @@
                                                 </div>
                                             </div>
                                         ) : (
-                                            <button
-                                                onClick={() => {
-                                                    setError(null);
-                                                    setInputMode('select');
-                                                }}
-                                                className="mt-3 text-sm font-bold hover:opacity-80"
-                                                style={{ color: 'var(--danger)' }}
-                                            >
-                                                {t.tryAnother}
-                                            </button>
+                                            <div className="mt-3 flex flex-wrap items-center gap-4">
+                                                {retryAction && (
+                                                    <button
+                                                        onClick={() => {
+                                                            const action = retryAction;
+                                                            setError(null);
+                                                            setRetryAction(null);
+                                                            action();
+                                                        }}
+                                                        disabled={loading}
+                                                        className="px-4 py-2 rounded-lg text-sm font-bold text-white transition-all hover:opacity-90"
+                                                        style={{ backgroundColor: 'var(--danger)' }}
+                                                    >
+                                                        ↻ {lang === 'de' ? 'Erneut versuchen' : 'Try again'}
+                                                    </button>
+                                                )}
+                                                <button
+                                                    onClick={() => {
+                                                        setError(null);
+                                                        setRetryAction(null);
+                                                        setInputMode('select');
+                                                    }}
+                                                    className="text-sm font-bold hover:opacity-80"
+                                                    style={{ color: 'var(--danger)' }}
+                                                >
+                                                    {t.tryAnother}
+                                                </button>
+                                            </div>
                                         )}
                                     </div>
                                 </div>

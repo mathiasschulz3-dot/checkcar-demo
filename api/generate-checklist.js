@@ -1,6 +1,8 @@
 // api/generate-checklist.js
 // Enhanced with MODEL-SPECIFIC problem detection from KBA, TÜV reports, and owner forums
 
+import { generateJSON, sendError } from './_lib/llm.js';
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -9,13 +11,8 @@ export default async function handler(req, res) {
   try {
     const { vehicleInfo, checkType } = req.body;
 
-    const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-
-    if (!GEMINI_API_KEY) {
-      console.error('GEMINI_API_KEY not configured in Vercel Environment Variables!');
-      return res.status(500).json({ 
-        error: 'API Key not configured. Please set GEMINI_API_KEY in Vercel Environment Variables.' 
-      });
+    if (!vehicleInfo || typeof vehicleInfo !== 'string' || vehicleInfo.length > 2000) {
+      return res.status(400).json({ error: 'BAD_INPUT' });
     }
 
     // System prompts with MODEL-SPECIFIC problem focus
@@ -135,68 +132,15 @@ IMPORTANT:
 - Prioritize issues that lead to expensive repairs or safety concerns
 - Include diagnostic tips (sounds, symptoms, visual indicators)`;
 
-    // Call Gemini API with grounding for real-world data
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          contents: [{
-            parts: [{
-              text: `${systemPrompt}\n\nVehicle: ${vehicleInfo}\n\nIMPORTANT: Research known problems for this specific model from KBA recalls, TÜV reports, forums, and technical bulletins. Include specific component names and failure patterns.\n\nCreate the checklist:`
-            }]
-          }],
-          generationConfig: {
-            temperature: 0.4, // Lower temperature for more factual, less creative output
-            maxOutputTokens: 8192, // Increased for detailed model-specific information
-            topP: 0.95,
-            topK: 40
-          }
-        })
-      }
-    );
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error('Gemini API Error:', response.status, errorText);
-      return res.status(response.status).json({ 
-        error: `Gemini API Error: ${response.status}`,
-        details: errorText
-      });
-    }
-
-    const data = await response.json();
-    
-    if (!data.candidates || !data.candidates[0] || !data.candidates[0].content) {
-      console.error('Invalid Gemini response:', data);
-      return res.status(500).json({ 
-        error: 'Invalid response from Gemini API' 
-      });
-    }
-
-    const generatedText = data.candidates[0].content.parts[0].text;
-
-    // Extract JSON from response
-    const jsonMatch = generatedText.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      const checklist = JSON.parse(jsonMatch[0]);
-      return res.status(200).json(checklist);
-    } else {
-      console.error('Could not parse JSON from:', generatedText);
-      return res.status(500).json({ 
-        error: 'Could not parse API response',
-        rawResponse: generatedText 
-      });
-    }
-
-  } catch (error) {
-    console.error('Server Error:', error);
-    return res.status(500).json({ 
-      error: 'Internal server error',
-      message: error.message 
+    const { data, provider } = await generateJSON({
+      prompt: `${systemPrompt}\n\nVehicle: ${vehicleInfo}\n\nIMPORTANT: Research known problems for this specific model from KBA recalls, TÜV reports, forums, and technical bulletins. Include specific component names and failure patterns.\n\nCreate the checklist:`,
+      temperature: 0.4, // Lower temperature for more factual, less creative output
+      maxTokens: 8192,  // Room for detailed model-specific information
     });
+
+    res.setHeader('X-AI-Provider', provider);
+    return res.status(200).json(data);
+  } catch (error) {
+    return sendError(res, error);
   }
 }
